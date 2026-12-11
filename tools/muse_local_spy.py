@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Muse Local DTC Competitor Spy v2.1.0 (Residential-IP Edition)
+Muse Local DTC Competitor Spy v2.1.2 (Residential-IP Edition)
 - Zero external pip dependencies (Python 3 stdlib only)
 - Runs directly on Muse's own dynamic residential IP (never touches user's local PC IP)
 - Queries CrUX Top 1M + Tranco Top 1M traffic tier from VPS zero-anti-scraping local rank DB
 - Fetches /products.json, /products/<handle>.js, /sitemap.xml, on-site review velocity
   (Judge.me / Okendo / Stamped / Loox / JSON-LD), and Trustpilot __NEXT_DATA__ (1-3 star pain points)
-- Queries New Site Radar (--radar) and Google+YouTube+Amazon keyword expansion (--keywords) via VPS
 - Calculates break-even ROAS & light-parcel unit economics locally
 - Supports BOTH CLI mode and local stdio MCP mode (--mcp)
 
@@ -14,11 +13,12 @@ Usage:
   CLI inspect:    python3 muse_local_spy.py https://example.com/products/item
   CLI traffic:    python3 muse_local_spy.py --traffic domain1.com domain2.com
   CLI trustpilot: python3 muse_local_spy.py --trustpilot example.com
-  CLI radar:      python3 muse_local_spy.py --radar [EN|DE|FR|ES|ALL]
-  CLI keywords:   python3 muse_local_spy.py --keywords "sauna hat" [US|UK|DE|FR|ES|NL]
   Local MCP:      python3 muse_local_spy.py --mcp
 """
 import datetime
+import gzip
+import html as html_mod
+import http.client
 import json
 import os
 import re
@@ -51,22 +51,37 @@ def normalize_origin(raw: str) -> str:
     return f"{p.scheme}://{p.netloc}"
 
 
-def http_get(url: str, timeout: int = 12, headers=None):
+def http_get(url: str, timeout: int = 12, headers=None, retries: int = 2):
     hdrs = {
         "User-Agent": UA,
         "Accept": "application/json, text/html, application/xml, text/xml, */*",
         "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, identity",
+        "Connection": "close",
     }
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(2_500_000).decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        return e.code, ""
-    except Exception as e:
-        return 0, str(e)
+    last_err = ""
+    for _ in range(max(1, retries)):
+        req = urllib.request.Request(url, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(2_500_000)
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except Exception:
+                        pass
+                return resp.status, raw.decode("utf-8", errors="replace")
+        except http.client.IncompleteRead as e:
+            last_err = f"IncompleteRead({len(e.partial)} bytes)"
+            continue
+        except urllib.error.HTTPError as e:
+            return e.code, ""
+        except Exception as e:
+            last_err = str(e)
+            continue
+    return 0, last_err
 
 
 def _parse_iso_date(s: str):
@@ -94,26 +109,90 @@ def query_traffic_vps(domains):
     return {"ok": False, "error": f"VPS traffic API HTTP {st}"}
 
 
-def query_radar_vps(lang="ALL", min_q=1.5, shopify_only=False, limit=25):
-    q = urllib.parse.urlencode({"lang": lang, "min_q": min_q, "shopify_only": "1" if shopify_only else "0", "limit": limit, "token": SPY_API_TOKEN})
-    st, txt = http_get(f"{SPY_API_BASE}/api/radar?{q}", timeout=15)
-    if st == 200:
-        try:
-            return json.loads(txt)
-        except Exception:
-            pass
-    return {"ok": False, "error": f"VPS radar API HTTP {st}"}
+
+
+BLACKLIST_RADAR = ("vape", "vapes", "nicotine", "cbd", "thc", "casino", "betting", "adult", "sex toy", "porn", "gun ", "firearm", "ammo", "holster")
+AMZ_MIDS = {"US": ("ATVPDKIKX0DER", "en"), "UK": ("A1F83G8C2ARO7P", "en"), "DE": ("A1PA6795UKMFR9", "de"), "FR": ("A13V1IB3VIYZZH", "fr"), "ES": ("A1RKKUPIHCS9HS", "es"), "NL": ("A1805IZSGTT6HS", "nl"), "AU": ("A39IBJ37TRP1C6", "en")}
+MODS = {"en": ["for", "kit", "refill", "replacement", "holder", "waterproof"], "de": ["für", "set", "ersatz", "nachfüll"], "fr": ["pour", "kit", "recharge", "remplacement"], "es": ["para", "kit", "recambio"], "nl": ["voor", "set", "navulling"]}
+
+
+def _radar_local_fallback(lang="ALL", min_q=1.5, shopify_only=False, limit=25):
+    st, body = http_get("https://newsiteradar.app/zh/category/ecommerce", timeout=15)
+    if st != 200 or not body:
+        return {"ok": False, "error": f"Local radar fallback HTTP {st}"}
+    rows = re.findall(r'<tr class="site-row"[^>]*>(.*?)</tr>', body, flags=re.S)
+    items, lf = [], (lang or "ALL").upper()
+    for row in rows:
+        md = re.search(r'class="domain-name"[^>]*>([^<]+)<', row)
+        if not md:
+            continue
+        dom = md.group(1).strip().lower()
+        mq = re.search(r'>Q\s*([0-9.]+)<', row)
+        q = float(mq.group(1)) if mq else 0.0
+        mpay = re.search(r'class="mini-pill pay"[^>]*>([^<]+)<', row)
+        pay = mpay.group(1).strip() if mpay else ""
+        ml = re.search(r'class="mini-pill"[^>]*>([A-Z]{2})<', row)
+        sl = ml.group(1).strip().upper() if ml else ""
+        mt = re.search(r'class="ellipsis"\s+title="([^"]*)"', row)
+        title = html_mod.unescape(mt.group(1)).strip() if mt else ""
+        if q < float(min_q or 0) or (shopify_only and pay.lower() != "shopify") or (lf != "ALL" and sl and sl != lf):
+            continue
+        if any(b in f"{dom} {title}".lower() for b in BLACKLIST_RADAR):
+            continue
+        seed_kw = re.split(r"\s+[\|\-–—·]\s+|\s*[\|·:]\s*", title)[0].strip()[:60]
+        items.append({"domain": dom, "url": f"https://{dom}/", "q_score": q, "payment_stack": pay, "lang": sl, "title": title[:120], "seed_keyword": seed_kw})
+        if len(items) >= int(limit or 25):
+            break
+    return {"ok": True, "mode": "local_direct_fallback", "filtered_count": len(items), "items": items}
+
+
+def _keywords_local_fallback(seed, market="US", include_modifiers=True):
+    mkt = (market or "US").upper()
+    mid, hl = AMZ_MIDS.get(mkt, ("ATVPDKIKX0DER", "en"))
+    qs = [seed] + ([f"{seed} {m}" for m in MODS.get(hl, MODS["en"])] if include_modifiers else [])
+    kw_srcs = {}
+    for idx, q in enumerate(qs):
+        st1, t1 = http_get("https://suggestqueries.google.com/complete/search?" + urllib.parse.urlencode({"client": "firefox", "hl": hl, "q": q}), timeout=8)
+        if st1 == 200 and t1.strip().startswith("["):
+            for k in (json.loads(t1)[1] if len(json.loads(t1)) > 1 else []):
+                kw_srcs.setdefault(str(k).strip().lower(), set()).add("google")
+        st2, t2 = http_get("https://completion.amazon.com/api/2017/suggestions?" + urllib.parse.urlencode({"mid": mid, "alias": "aps", "prefix": q}), timeout=8)
+        if st2 == 200 and t2.strip().startswith("{"):
+            for s in (json.loads(t2).get("suggestions") or []):
+                if s.get("value"):
+                    kw_srcs.setdefault(str(s["value"]).strip().lower(), set()).add("amazon")
+        if idx < 3:
+            st3, t3 = http_get("https://suggestqueries.google.com/complete/search?" + urllib.parse.urlencode({"client": "firefox", "ds": "yt", "hl": hl, "q": q}), timeout=8)
+            if st3 == 200 and t3.strip().startswith("["):
+                for k in (json.loads(t3)[1] if len(json.loads(t3)) > 1 else []):
+                    kw_srcs.setdefault(str(k).strip().lower(), set()).add("youtube")
+    kw_srcs.pop(seed.lower(), None)
+    ranked = sorted([{"keyword": k, "platforms": sorted(list(v)), "platform_count": len(v)} for k, v in kw_srcs.items()], key=lambda x: (-x["platform_count"], len(x["keyword"])))
+    return {"ok": True, "mode": "local_direct_fallback", "seed": seed, "market": mkt, "total_keywords": len(ranked), "multi_platform_high_intent": [r for r in ranked if r["platform_count"] >= 2][:30], "all_keywords_top_60": ranked[:60]}
+
+
+def query_radar_vps(lang="ALL", min_q=1.5, shopify_only=False, limit=15):
+    if SPY_API_TOKEN:
+        q = urllib.parse.urlencode({"lang": lang, "min_q": min_q, "shopify_only": "1" if shopify_only else "0", "limit": limit, "token": SPY_API_TOKEN})
+        st, txt = http_get(f"{SPY_API_BASE}/api/radar?{q}", timeout=12)
+        if st == 200:
+            try:
+                return json.loads(txt)
+            except Exception:
+                pass
+    return _radar_local_fallback(lang=lang, min_q=min_q, shopify_only=shopify_only, limit=limit)
 
 
 def query_keywords_vps(seed, market="US", include_modifiers=True):
-    q = urllib.parse.urlencode({"seed": seed, "market": market, "modifiers": "1" if include_modifiers else "0", "token": SPY_API_TOKEN})
-    st, txt = http_get(f"{SPY_API_BASE}/api/keywords?{q}", timeout=20)
-    if st == 200:
-        try:
-            return json.loads(txt)
-        except Exception:
-            pass
-    return {"ok": False, "error": f"VPS keywords API HTTP {st}"}
+    if SPY_API_TOKEN:
+        q = urllib.parse.urlencode({"seed": seed, "market": market, "modifiers": "1" if include_modifiers else "0", "token": SPY_API_TOKEN})
+        st, txt = http_get(f"{SPY_API_BASE}/api/keywords?{q}", timeout=15)
+        if st == 200:
+            try:
+                return json.loads(txt)
+            except Exception:
+                pass
+    return _keywords_local_fallback(seed=seed, market=market, include_modifiers=include_modifiers)
 
 
 def scan_sitemap_local(origin: str):
@@ -336,6 +415,7 @@ def fetch_trustpilot_local(domain_or_url: str):
         if (rv.get("labels") or {}).get("verification", {}).get("isVerified"):
             verified += 1
 
+    # Fetch 1-3 star pain points
     negatives = []
     st_n, html_n = http_get(f"https://www.trustpilot.com/review/{dom}?stars=1&stars=2&stars=3", timeout=12)
     if st_n == 200:
@@ -405,7 +485,7 @@ def run_stdio_mcp():
         if m == "notifications/initialized":
             continue
         if m == "initialize":
-            resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "muse-local-spy", "version": "2.1.0"}}}
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "muse-local-spy", "version": "2.1.2"}}}
         elif m == "tools/list":
             resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}
         elif m == "tools/call":
@@ -417,7 +497,7 @@ def run_stdio_mcp():
             elif name == "fetch_trustpilot_reviews":
                 res = fetch_trustpilot_local(args["domain"])
             elif name == "fetch_new_dtc_radar":
-                res = query_radar_vps(lang=args.get("lang", "ALL"), shopify_only=bool(args.get("shopify_only", False)), limit=int(args.get("limit", 25)))
+                res = query_radar_vps(lang=args.get("lang", "ALL"), shopify_only=bool(args.get("shopify_only", False)), limit=int(args.get("limit", 15)))
             elif name == "expand_keywords":
                 res = query_keywords_vps(seed=args["seed"], market=args.get("market", "US"))
             else:
@@ -445,5 +525,5 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 2:
         print(json.dumps(inspect_local(sys.argv[1]), ensure_ascii=False, indent=2))
     else:
-        print("Usage: python3 muse_local_spy.py <url> | --traffic <d1> <d2> | --trustpilot <domain> | --radar [lang] | --keywords <seed> [mkt] | --mcp", file=sys.stderr)
+        print("Usage: python3 muse_local_spy.py <url> | --traffic <d1> <d2> | --trustpilot <domain> | --mcp", file=sys.stderr)
         sys.exit(1)
